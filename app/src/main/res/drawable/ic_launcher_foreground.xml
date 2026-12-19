@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- House -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,27 L83,50 L77,50 L77,80 Q77,82 75,82 L33,82 Q31,82 31,80 L31,50 L25,50 Z" />
+    <!-- Chimney -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M68,33 L74,33 L74,43 L68,38.5 Z" />
+    <!-- Ledger lines -->
+    <path
+        android:fillColor="#0E6B57"
+        android:pathData="M40,56 L68,56 L68,60 L40,60 Z M40,64 L68,64 L68,68 L40,68 Z M40,72 L58,72 L58,76 L40,76 Z" />
+    <!-- Gold coin -->
+    <path
+        android:fillColor="#E0A63A"
+        android:pathData="M54,44 m-5,0 a5,5 0,1 1,10 0 a5,5 0,1 1,-10 0" />
+</vector>

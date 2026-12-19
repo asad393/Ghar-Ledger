@@ -1,0 +1,164 @@
+name: Android Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_release:
+        description: "Also build a signed release APK (needs signing secrets — see docs/RELEASE_SIGNING.md)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle (with caching)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      # OPTIONAL: bake Firebase config into the APK so cloud sync is pre-configured.
+      # Skipped automatically when the GOOGLE_SERVICES_JSON secret is not set —
+      # the app still builds and works offline, and config can be imported in-app.
+      - name: Load optional Firebase config
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "$GOOGLE_SERVICES_JSON" ]; then
+            echo "No GOOGLE_SERVICES_JSON secret — building the offline-ready APK (sync can be set up inside the app)."
+            exit 0
+          fi
+          printf '%s' "$GOOGLE_SERVICES_JSON" > "$RUNNER_TEMP/gs.json"
+          if ! jq empty "$RUNNER_TEMP/gs.json" 2>/dev/null; then
+            echo "::warning::GOOGLE_SERVICES_JSON secret is not valid JSON — ignoring it."
+            exit 0
+          fi
+          PKG="com.gharledger.app"
+          PROJECT_ID=$(jq -r '.project_info.project_id // empty' "$RUNNER_TEMP/gs.json")
+          APP_ID=$(jq -r --arg p "$PKG" '([.client[] | select(.client_info.android_client_info.package_name == $p)] + .client)[0].client_info.mobilesdk_app_id // empty' "$RUNNER_TEMP/gs.json")
+          API_KEY=$(jq -r --arg p "$PKG" '([.client[] | select(.client_info.android_client_info.package_name == $p)] + .client)[0].api_key[0].current_key // empty' "$RUNNER_TEMP/gs.json")
+          rm -f "$RUNNER_TEMP/gs.json"
+          if [ -z "$PROJECT_ID" ] || [ -z "$APP_ID" ] || [ -z "$API_KEY" ]; then
+            echo "::warning::Could not read project_id / mobilesdk_app_id / api_key from GOOGLE_SERVICES_JSON — ignoring it."
+            exit 0
+          fi
+          echo "::add-mask::$API_KEY"
+          echo "::add-mask::$APP_ID"
+          {
+            echo "FIREBASE_API_KEY=$API_KEY"
+            echo "FIREBASE_APP_ID=$APP_ID"
+            echo "FIREBASE_PROJECT_ID=$PROJECT_ID"
+          } >> "$GITHUB_ENV"
+          echo "Firebase config loaded for project $PROJECT_ID — cloud sync will be pre-configured."
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Rename APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/GharLedger-debug-${GITHUB_RUN_NUMBER}.apk"
+          ls -la dist
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GharLedger-debug-apk
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # ---------- optional signed release build ----------
+      - name: Build signed release APK
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release }}
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ] || [ -z "$RELEASE_KEYSTORE_PASSWORD" ] || [ -z "$RELEASE_KEY_ALIAS" ]; then
+            echo "::error::Release signing secrets are missing. See docs/RELEASE_SIGNING.md."
+            exit 1
+          fi
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          export RELEASE_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          ./gradlew assembleRelease --stacktrace
+          rm -f "$RUNNER_TEMP/release.jks"
+          cp app/build/outputs/apk/release/app-release.apk "dist/GharLedger-release-${GITHUB_RUN_NUMBER}.apk"
+
+      - name: Upload release APK
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: GharLedger-release-apk
+          path: dist/GharLedger-release-*.apk
+          if-no-files-found: error
+
+      - name: Explain failure
+        if: failure()
+        run: |
+          {
+            echo "## ❌ Build failed"
+            echo ""
+            echo "Open the red step above and scroll to the first line that says **error** or **FAILED**."
+            echo ""
+            echo "- **Run unit tests failed** → a calculation test failed. Download *unit-test-reports* below for details."
+            echo "- **Build debug APK failed** → a compile error. The message names the file and line."
+            echo "- **Could not resolve / download** → a temporary network problem. Click *Re-run jobs*."
+            echo "- **Build signed release APK failed** → check the signing secrets (docs/RELEASE_SIGNING.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Explain success
+        if: success()
+        run: |
+          {
+            echo "## ✅ APK ready"
+            echo ""
+            echo "Scroll down to **Artifacts** on this page and download **GharLedger-debug-apk** (a .zip containing the .apk)."
+            if [ -n "$FIREBASE_PROJECT_ID" ]; then
+              echo ""
+              echo "Cloud sync is pre-configured for Firebase project \`$FIREBASE_PROJECT_ID\`."
+            else
+              echo ""
+              echo "Built without Firebase config — the app works fully offline; sync can be set up inside the app."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
